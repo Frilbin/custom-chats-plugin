@@ -1,0 +1,507 @@
+__id__ = "custom_chats"
+__name__ = "Custom Chats"
+__description__ = (
+    "Кастомные переписки: локальные сообщения от себя и от вымышленного персонажа "
+    "в открытом чате. Ничего не отправляется в сеть и не пишется в базу — сообщения "
+    "живут в памяти и исчезают при выходе из чата."
+)
+__author__ = "@username"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__category__ = ["chats", "tools"]
+
+import time
+import zlib
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from android_utils import log, run_on_ui_thread
+from client_utils import get_last_fragment, get_messages_controller, get_user_config
+from ui.alert import AlertDialogBuilder
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Text
+
+from java.lang import Long as JLong
+from org.telegram.messenger import MessageObject
+from org.telegram.tgnet import TLRPC
+from org.telegram.ui import ChatActivity
+
+
+class CustomChatsPlugin(BasePlugin):
+    """Локальные фейковые сообщения «от себя» и «от персонажа» в открытом чате."""
+
+    CMD_OUT = ("я", "me")
+    CMD_IN = ("он", "она", "ф", "fake")
+    CMD_PERSONA = ("п", "persona")
+    CMD_CLEAR = ("фкл", "fakeclear", "очистить")
+    CMD_HELP = ("фх", "fakehelp")
+
+    # Положительные id, заведомо больше реальных, чтобы не пересекаться
+    # с настоящими сообщениями и не выглядеть «отправляющимися».
+    FAKE_ID_BASE = 2_000_000_000
+    # Стабильный uid персонажа по имени — цвет аватарки не меняется между сессиями.
+    PERSONA_UID_BASE = 1_500_000_000
+    PERSONA_UID_SPAN = 400_000_000
+
+    HELP_TEXT = (
+        ".я <текст> — сообщение от себя (справа)\n"
+        ".он <текст> — сообщение от активного персонажа (слева)\n"
+        ".п <имя> — создать или выбрать персонажа\n"
+        ".фкл — удалить фейковые сообщения из текущего чата\n"
+        ".фх — эта справка\n\n"
+        "Сообщения существуют только в памяти приложения: они не отправляются, "
+        "не сохраняются в чат и исчезают при выходе из него."
+    )
+
+    # ---------- lifecycle ----------
+
+    def on_plugin_load(self):
+        self._fakes_map = {}  # dialog_id -> [(fake_id, MessageObject), ...]
+        self._id_seq = 0
+        self.add_on_send_message_hook()
+        log("custom_chats: загружен; команды: .я / .он / .п / .фкл / .фх")
+
+    def on_plugin_unload(self):
+        self._fakes_map = {}
+        log("custom_chats: выгружен")
+
+    # ---------- hook ----------
+
+    def on_send_message_hook(self, account, params):
+        try:
+            prefix = (self.get_setting("prefix", ".") or ".").strip() or "."
+            raw = getattr(params, "message", None)
+            if not isinstance(raw, str):
+                return HookResult()
+            text = raw.strip()
+            if not text.startswith(prefix):
+                return HookResult()
+
+            body = text[len(prefix):].strip()
+            parts = body.split(" ", 1)
+            first = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+
+            peer = getattr(params, "peer", 0) or 0
+
+            if first in self.CMD_OUT:
+                return self._handle_out(account, peer, arg)
+            if first in self.CMD_IN:
+                return self._handle_in(account, peer, arg)
+            if first in self.CMD_PERSONA:
+                return self._handle_persona(arg)
+            if first in self.CMD_CLEAR:
+                run_on_ui_thread(self._clear_fakes_ui)
+                return HookResult(strategy=HookStrategy.CANCEL)
+            if first in self.CMD_HELP:
+                run_on_ui_thread(self._show_help_ui)
+                return HookResult(strategy=HookStrategy.CANCEL)
+        except Exception as e:
+            log("custom_chats: ошибка в хуке: %s" % e)
+        return HookResult()
+
+    # ---------- command handlers (все возвращают CANCEL: команда не отправляется) ----------
+
+    def _handle_out(self, account, peer, arg):
+        if not arg:
+            BulletinHelper.show_error("Формат: .я <текст>")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        run_on_ui_thread(lambda: self._insert_fake_ui(account, peer, arg, True, None))
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def _handle_in(self, account, peer, arg):
+        if not arg:
+            BulletinHelper.show_error("Формат: .он <текст>")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        personas = self.get_setting("personas", [])
+        name = self.get_setting("active_persona", "")
+        if not name or name not in personas:
+            BulletinHelper.show_error("Персонаж не выбран. Задайте его: .п <имя> или в настройках плагина")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        run_on_ui_thread(lambda: self._insert_fake_ui(account, peer, arg, False, name))
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    def _handle_persona(self, arg):
+        if not arg:
+            personas = self.get_setting("personas", [])
+            active = self.get_setting("active_persona", "")
+            if active:
+                BulletinHelper.show_info(
+                    "Активный персонаж: «%s» (всего: %d)" % (active, len(personas))
+                )
+            else:
+                BulletinHelper.show_info("Персонаж не выбран. Формат: .п <имя>")
+            return HookResult(strategy=HookStrategy.CANCEL)
+
+        name = arg[:40]
+        personas = self.get_setting("personas", [])
+        created = name not in personas
+        if created:
+            personas.append(name)
+            self.set_setting("personas", personas)
+        self.set_setting("active_persona", name)
+        if created:
+            BulletinHelper.show_success("Персонаж «%s» создан и выбран" % name)
+        else:
+            BulletinHelper.show_success("Активный персонаж: «%s»" % name)
+        return HookResult(strategy=HookStrategy.CANCEL)
+
+    # ---------- вставка сообщения в открытый чат ----------
+
+    def _insert_fake_ui(self, account, peer, text, outgoing, persona_name):
+        try:
+            frag = self._find_chat_activity()
+            if frag is None:
+                BulletinHelper.show_error("Откройте чат, в который нужно добавить сообщение")
+                return
+
+            try:
+                frag_dialog = int(frag.getDialogId())
+            except Exception:
+                frag_dialog = 0
+            dialog_id = int(peer) if peer else frag_dialog
+            # Защита от «чужих» вызовов (другой аккаунт в фоне): вставляем только
+            # в тот чат, который реально открыт на экране.
+            if frag_dialog and dialog_id and frag_dialog != dialog_id:
+                log("custom_chats: пропущено — открыт чат %d, а отправка в %d" % (frag_dialog, dialog_id))
+                return
+
+            if outgoing:
+                sender_uid = self._self_uid(account)
+            else:
+                sender_uid = self._persona_uid(persona_name)
+                self._cache_persona_user(account, persona_name, sender_uid)
+
+            fake_id = self._next_id()
+            msg = TLRPC.TL_message()
+            msg.id = fake_id
+            msg.message = text
+            msg.dialog_id = dialog_id
+            msg.date = int(time.time())
+            msg.out = bool(outgoing)
+            try:
+                msg.media = TLRPC.TL_messageMediaEmpty()
+            except Exception:
+                pass
+            try:
+                msg.random_id = int(time.time() * 1000)
+            except Exception:
+                pass
+            try:
+                peer_obj = TLRPC.TL_peerUser()
+                peer_obj.user_id = int(sender_uid)
+                msg.from_id = peer_obj
+                msg.flags |= getattr(TLRPC, "MESSAGE_FLAG_HAS_FROM_ID", 0x100)
+            except Exception as e:
+                log("custom_chats: from_id не установлен: %s" % e)
+            if outgoing:
+                msg.flags |= getattr(TLRPC, "MESSAGE_FLAG_OUT", 0x01)
+
+            mo = self._build_message_object(account, msg)
+            if mo is None:
+                BulletinHelper.show_error("Не удалось собрать сообщение — смотрите лог плагина")
+                return
+
+            frag.messages.add(mo)
+            try:
+                mbid = getattr(frag, "messagesById", None)
+                if mbid is not None:
+                    mbid.put(fake_id, mo)
+            except Exception:
+                pass
+            self._fakes_map.setdefault(dialog_id, []).append((fake_id, mo))
+            self._notify(frag, scroll=True)
+        except Exception as e:
+            log("custom_chats: вставка не удалась: %s" % e)
+            try:
+                BulletinHelper.show_error("Ошибка вставки сообщения — смотрите лог плагина")
+            except Exception:
+                pass
+
+    def _build_message_object(self, account, msg):
+        # Сигнатуры конструктора MessageObject меняются между версиями клиента,
+        # поэтому пробуем варианты от простого к сложному.
+        mc = get_messages_controller(account)
+        candidates = []
+        try:
+            candidates.append((account, msg, True, False))
+        except Exception:
+            pass
+        for maps in (
+            (mc.users, mc.chats),
+            (mc.usersDict, mc.chatsDict),
+        ):
+            try:
+                candidates.append((account, msg, maps[0], maps[1], True, False))
+            except Exception:
+                pass
+            try:
+                candidates.append((account, msg, maps[0], True, False))
+            except Exception:
+                pass
+
+        for i, args in enumerate(candidates):
+            try:
+                return MessageObject(*args)
+            except Exception as e:
+                log("custom_chats: MessageObject вариант #%d не подошёл: %s" % (i, e))
+        return None
+
+    # ---------- очистка ----------
+
+    def _clear_fakes_ui(self):
+        try:
+            frag = self._find_chat_activity()
+            if frag is None:
+                BulletinHelper.show_error("Откройте чат")
+                return
+            try:
+                dialog_id = int(frag.getDialogId())
+            except Exception:
+                dialog_id = 0
+            fakes = self._fakes_map.pop(dialog_id, [])
+            if not fakes:
+                BulletinHelper.show_info("В этом чате нет добавленных сообщений (или чат переоткрывался)")
+                return
+            removed = 0
+            messages = frag.messages
+            for fake_id, mo in fakes:
+                try:
+                    if messages.remove(mo):
+                        removed += 1
+                except Exception:
+                    pass
+            try:
+                mbid = getattr(frag, "messagesById", None)
+                if mbid is not None:
+                    for fake_id, mo in fakes:
+                        mbid.remove(fake_id)
+            except Exception:
+                pass
+            self._notify(frag, scroll=False)
+            BulletinHelper.show_success("Удалено сообщений: %d" % removed)
+        except Exception as e:
+            log("custom_chats: очистка не удалась: %s" % e)
+
+    # ---------- справка ----------
+
+    def _show_help_ui(self):
+        frag = self._find_chat_activity()
+        context = None
+        try:
+            context = frag.getParentActivity()
+        except Exception:
+            context = None
+        if context is None:
+            BulletinHelper.show_info("Команды: .я <текст> | .он <текст> | .п <имя> | .фкл")
+            return
+        try:
+            builder = AlertDialogBuilder(context)
+            builder.set_title("Custom Chats — справка")
+            builder.set_message(self.HELP_TEXT)
+            builder.set_positive_button("Понятно", None)
+            builder.show()
+        except Exception as e:
+            log("custom_chats: диалог справки не открылся: %s" % e)
+            BulletinHelper.show_info("Команды: .я <текст> | .он <текст> | .п <имя> | .фкл")
+
+    # ---------- служебное ----------
+
+    def _find_chat_activity(self):
+        try:
+            frag = get_last_fragment()
+        except Exception:
+            return None
+        if frag is None:
+            return None
+        try:
+            if isinstance(frag, ChatActivity):
+                return frag
+        except Exception:
+            pass
+        try:
+            if frag.__class__.__name__ == "ChatActivity":
+                return frag
+        except Exception:
+            pass
+        return None
+
+    def _notify(self, frag, scroll):
+        adapter = None
+        try:
+            adapter = frag.chatAdapter
+        except Exception:
+            adapter = None
+        if adapter is None:
+            try:
+                adapter = frag.getChatAdapter()
+            except Exception:
+                adapter = None
+        if adapter is not None:
+            try:
+                adapter.notifyDataSetChanged()
+            except Exception as e:
+                log("custom_chats: notify не сработал: %s" % e)
+        if not scroll:
+            return
+        for name in ("moveScrollToBottom", "scrollToLastPosition"):
+            try:
+                meth = getattr(frag, name, None)
+                if callable(meth):
+                    meth()
+                    break
+            except Exception:
+                pass
+
+    def _next_id(self):
+        self._id_seq += 1
+        return self.FAKE_ID_BASE + self._id_seq
+
+    def _persona_uid(self, name):
+        seed = zlib.crc32((name or "user").encode("utf-8"))
+        return self.PERSONA_UID_BASE + (seed % self.PERSONA_UID_SPAN)
+
+    def _self_uid(self, account):
+        try:
+            uc = get_user_config(account)
+        except Exception:
+            return 0
+        if uc is None:
+            return 0
+        try:
+            v = uc.getClientUserId()
+            if v:
+                return int(v)
+        except Exception:
+            pass
+        try:
+            return int(uc.clientUserId)
+        except Exception:
+            return 0
+
+    def _cache_persona_user(self, account, name, uid):
+        try:
+            u = TLRPC.TL_user()
+            u.id = int(uid)
+            u.first_name = name or "Персонаж"
+            u.last_name = ""
+            u.bot = False
+        except Exception as e:
+            log("custom_chats: TL_user не создался: %s" % e)
+            return
+        try:
+            get_messages_controller(account).putUser(u, False)
+            return
+        except Exception as e:
+            log("custom_chats: putUser не сработал: %s" % e)
+        mc = get_messages_controller(account)
+        for attr in ("users", "usersDict"):
+            try:
+                cache = getattr(mc, attr, None)
+                if cache is None:
+                    continue
+                try:
+                    cache.put(JLong(uid), u)
+                except Exception:
+                    cache.put(uid, u)
+            except Exception as e:
+                log("custom_chats: кеш %s недоступен: %s" % (attr, e))
+
+    # ---------- настройки ----------
+
+    def create_settings(self):
+        personas = self.get_setting("personas", [])
+        active = self.get_setting("active_persona", "")
+
+        rows = [
+            Header(text="Команды"),
+            Text(text=".я <текст>", subtext="Локальное сообщение от себя — справа"),
+            Text(text=".он <текст>", subtext="Локальное сообщение от активного персонажа — слева"),
+            Text(text=".п <имя>", subtext="Создать или выбрать персонажа"),
+            Text(text=".фкл", subtext="Убрать фейковые сообщения из текущего чата"),
+            Text(text=".фх", subtext="Справка диалогом"),
+            Text(
+                text="Показать справку",
+                accent=True,
+                on_click=lambda *_: run_on_ui_thread(self._show_help_ui),
+            ),
+            Divider(),
+            Header(text="Персонажи"),
+            Input(
+                key="new_persona",
+                text="Имя персонажа",
+                default="",
+                subtext="Введите имя и нажмите «Добавить персонажа»",
+            ),
+            Text(text="Добавить персонажа", accent=True, on_click=self._on_add_persona),
+        ]
+
+        if personas:
+            rows.append(Divider())
+            for name in personas:
+                is_active = name == active
+                rows.append(
+                    Text(
+                        text=name,
+                        subtext="Активный персонаж" if is_active
+                        else "Нажмите — сделать активным; долгое нажатие — удалить",
+                        accent=is_active,
+                        on_click=self._make_select_persona(name),
+                        on_long_click=self._make_delete_persona(name),
+                    )
+                )
+        else:
+            rows.append(Text(text="Персонажей пока нет", subtext="Добавьте здесь или командой .п <имя>"))
+
+        rows.extend([
+            Divider(),
+            Header(text="Другое"),
+            Input(
+                key="prefix",
+                text="Префикс команд",
+                default=".",
+                subtext="Например «.» или «!» — команды с этим префиксом не отправляются",
+            ),
+            Divider(),
+            Header(text="Ограничения"),
+            Text(
+                text="Сообщения не сохраняются",
+                subtext="Они живут в памяти приложения и исчезают при выходе из чата — база остаётся чистой",
+            ),
+            Text(
+                text="Имя персонажа видно в группах",
+                subtext="В личных чатах сообщение персонажа — просто левый пузырь, без имени",
+            ),
+        ])
+        return rows
+
+    def _on_add_persona(self, *_args):
+        name = (self.get_setting("new_persona", "") or "").strip()[:40]
+        if not name:
+            BulletinHelper.show_error("Введите имя персонажа")
+            return
+        personas = self.get_setting("personas", [])
+        if name not in personas:
+            personas.append(name)
+        self.set_setting("active_persona", name)
+        self.set_setting("new_persona", "")
+        self.set_setting("personas", personas, reload_settings=True)
+        BulletinHelper.show_success("Персонаж «%s» добавлен и выбран" % name)
+
+    def _make_select_persona(self, name):
+        def handler(_view):
+            self.set_setting("active_persona", name)
+            self.set_setting("personas", self.get_setting("personas", []), reload_settings=True)
+            BulletinHelper.show_success("Активный персонаж: «%s»" % name)
+        return handler
+
+    def _make_delete_persona(self, name):
+        def handler(_view):
+            personas = self.get_setting("personas", [])
+            if name in personas:
+                personas.remove(name)
+            if self.get_setting("active_persona", "") == name:
+                self.set_setting("active_persona", personas[0] if personas else "")
+            self.set_setting("personas", personas, reload_settings=True)
+            BulletinHelper.show_info("Персонаж «%s» удалён" % name)
+        return handler
