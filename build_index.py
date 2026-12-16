@@ -24,8 +24,8 @@ REPOSITORY = {
     "schema": 1,
     "name": "Custom Chats",
     "description": "Локальные фейковые переписки для exteraGram.",
-    "author": "@username",
-    "homepage": "https://github.com/username/custom-chats-plugin",
+    "author": "@Frilbin",
+    "homepage": "https://github.com/Frilbin/custom-chats-plugin",
 }
 
 FIELDS = (

@@ -22,16 +22,16 @@ exteraGram](https://plugins.exteragram.app/docs/plugin-repositories): индек
 ## Установка через каталог exteraGram
 
 1. exteraGram **12.5.1+**: Настройки → exteraGram → **Плагины** → включите движок плагинов.
-2. В разделе плагинов откройте **Каталог** и добавьте свой репозиторий, вставив его адрес:
-   `https://github.com/<вы>/<имя-репозитория>` (после того как запушите его на GitHub).
+2. В разделе плагинов откройте **Каталог** и добавьте репозиторий, вставив его адрес:
+   `https://github.com/Frilbin/custom-chats-plugin`.
 3. Установка плагинов из своего репозитория требует включённого пункта
    **«Неизвестные источники»** в настройках плагинов.
 4. Найдите в каталоге **Custom Chats** и установите.
 
-Готовые ссылки для распространения (после пуша на GitHub):
+Готовые ссылки для распространения:
 
 ```
-https://t.me/exteraPluginRepo?git=https%3A%2F%2Fgithub.com%2F<вы>%2F<имя-репозитория>
+https://t.me/exteraPluginRepo?git=https%3A%2F%2Fgithub.com%2FFrilbin%2Fcustom-chats-plugin
 ```
 
 Также можно установить файл напрямую: импортируйте
@@ -65,8 +65,8 @@ https://t.me/exteraPluginRepo?git=https%3A%2F%2Fgithub.com%2F<вы>%2F<имя-р
 3. Закоммитьте и запушьте. С GitHub Actions (`.github/workflows/index.yml`) индекс
    пересобирается сам при каждом пуше в `main`.
 
-Перед публикацией замените `@username` на свой ник: в метаданных плагина
-(`__author__`) и в `build_index.py` (`REPOSITORY`), затем снова запустите
+Автор уже проставлен: `@Frilbin` в метаданных плагина и в `build_index.py` (`REPOSITORY`).
+Если захотите его поменять — отредактируйте эти места и снова запустите
 `python build_index.py`.
 
 ## Этика

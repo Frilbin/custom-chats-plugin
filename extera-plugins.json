@@ -2,14 +2,14 @@
   "schema": 1,
   "name": "Custom Chats",
   "description": "Локальные фейковые переписки для exteraGram.",
-  "author": "@username",
-  "homepage": "https://github.com/username/custom-chats-plugin",
+  "author": "@Frilbin",
+  "homepage": "https://github.com/Frilbin/custom-chats-plugin",
   "plugins": [
     {
       "id": "custom_chats",
       "name": "Custom Chats",
       "description": "Кастомные переписки: локальные сообщения от себя и от вымышленного персонажа в открытом чате. Ничего не отправляется в сеть и не пишется в базу — сообщения живут в памяти и исчезают при выходе из чата.",
-      "author": "@username",
+      "author": "@Frilbin",
       "version": "1.0.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
@@ -18,9 +18,9 @@
         "tools"
       ],
       "file": "plugins/custom_chats/custom_chats.plugin",
-      "sha256": "eefac819a90f767745029b32ec0b941125b827684af2a7faa988f2a79a9a47e5",
-      "size": 21284,
-      "updated_at": "2026-12-16T16:35:42Z"
+      "sha256": "7d8132b6dee4a8503b62fa3560fb8c6a046020d55c44dcaaddc5367a77471146",
+      "size": 21283,
+      "updated_at": "2026-12-16T17:17:27Z"
     }
   ]
 }
